@@ -2,10 +2,22 @@
 from __future__ import annotations
 
 import math
+import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 MAX_POINTS_PER_CURVE = 5000
+
+# Work order numbers: printable, path-safe, bounded length.
+WORK_ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _check_work_order(v: str) -> str:
+    if not WORK_ORDER_RE.match(v):
+        raise ValueError(
+            "work_order must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        )
+    return v
 
 
 class CurvePoint(BaseModel):
@@ -39,3 +51,32 @@ class CurvePair(BaseModel):
                 direction = "non-decreasing" if name == "loading" else "non-increasing"
                 raise ValueError(f"{name} setpoints must be {direction}")
         return self
+
+
+class CurveSubmission(CurvePair):
+    """Curve pair plus the work order it belongs to.
+
+    ``work_order`` is required (and must match the current one) once a part
+    replacement is registered for the station; stations without a registered
+    replacement keep the original interface and must not send one.
+    """
+
+    work_order: str | None = Field(default=None, max_length=64)
+
+    @field_validator("work_order")
+    @classmethod
+    def _wo_format(cls, v: str | None) -> str | None:
+        if v is not None:
+            _check_work_order(v)
+        return v
+
+
+class PartReplacementRequest(BaseModel):
+    """Maintenance registration of a torque-sensor replacement."""
+
+    work_order: str = Field(min_length=1, max_length=64)
+
+    @field_validator("work_order")
+    @classmethod
+    def _wo_format(cls, v: str) -> str:
+        return _check_work_order(v)

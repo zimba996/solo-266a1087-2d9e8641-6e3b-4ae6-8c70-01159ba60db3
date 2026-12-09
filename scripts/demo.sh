@@ -4,7 +4,7 @@
 #   MODE=compose ./scripts/demo.sh all      # docker compose (default)
 #   MODE=local   ./scripts/demo.sh all      # plain uvicorn, same API calls
 #
-# Phases: load | restart | pause | kill | all
+# Phases: load | restart | pause | kill | replace | all
 set -euo pipefail
 
 MODE="${MODE:-compose}"
@@ -121,6 +121,35 @@ expect_version() {  # expect_version <station> <version> <context>
   info "OK: $1 version == $got ($3)"
 }
 
+# http_call <method> <path> [json-data] -> sets BODY, CODE, TIME (seconds)
+http_call() {
+  local method="$1" path="$2" data="${3:-}" out last
+  if [ -n "$data" ]; then
+    out=$(curl -sS -X "$method" "$BASE_URL$path" \
+      -H 'Content-Type: application/json' -d "$data" \
+      -w $'\n%{http_code} %{time_total}')
+  else
+    out=$(curl -sS -X "$method" "$BASE_URL$path" \
+      -w $'\n%{http_code} %{time_total}')
+  fi
+  BODY=$(printf '%s\n' "$out" | sed '$d')
+  last=$(printf '%s\n' "$out" | tail -n 1)
+  CODE="${last%% *}"
+  TIME="${last##* }"
+}
+
+expect_code() {  # expect_code <http-code> <context>
+  [ "$CODE" = "$1" ] || die "$2: expected HTTP $1, got $CODE (body: $BODY)"
+  info "OK: $2 -> HTTP $CODE (${TIME}s)"
+}
+
+expect_field() {  # expect_field <jq-filter> <expected> <context>
+  local got
+  got=$(printf '%s' "$BODY" | jq -r "$1")
+  [ "$got" = "$2" ] || die "$3: expected $1 == '$2', got '$got' (body: $BODY)"
+  info "OK: $3 ($1 == $2)"
+}
+
 show_recovery() {
   say "startup recovery report (actual bytes read per station)"
   curl -fsS "$BASE_URL/admin/recovery" | jq -c \
@@ -229,6 +258,177 @@ phase_kill() {
   expect_version st-3 2 "persists after another restart"
 }
 
+# With-work-order variant of a sample curve pair.
+with_wo() {  # with_wo <sample-file> <work-order>
+  jq -c --arg wo "$2" '. + {work_order: $wo}' "$ROOT/samples/$1.json"
+}
+
+phase_replace() {
+  say "part replacement: registration, pending calibration, work-order scoping"
+  api_up
+  local v rcpt1 rcpt2
+
+  info "st-4 baseline via the original interface (no work order)"
+  v=$(post_curves st-4 "$ROOT/samples/st-1-v1.json" | jq -r .version)
+  [ "$v" = "1" ] || die "st-4 baseline v1 failed, got $v"
+  v=$(post_curves st-4 "$ROOT/samples/st-1-v2.json" | jq -r .version)
+  [ "$v" = "2" ] || die "st-4 baseline v2 failed, got $v"
+  expect_version st-4 2 "before replacement"
+
+  say "register replacement WO-2001 on st-4 (receipt only after durable write)"
+  http_call POST /stations/st-4/part-replacements '{"work_order":"WO-2001"}'
+  expect_code 201 "register WO-2001"
+  expect_field .registered true "register WO-2001"
+  expect_field .deduplicated false "register WO-2001"
+  expect_field .record_version 3 "registration shares the station version sequence"
+  rcpt1=$(printf '%s' "$BODY" | jq -r .receipt)
+  info "receipt $rcpt1 returned after ${TIME}s (record fsync'd first)"
+
+  say "after registration, parameter reads report pending calibration"
+  http_call GET /stations/st-4/curves
+  expect_code 409 "GET st-4 while pending calibration"
+  expect_field .detail.error pending_calibration "GET st-4 while pending"
+  expect_field .detail.work_order WO-2001 "GET st-4 while pending"
+
+  say "replaced station only accepts curves for the current work order"
+  http_call POST /stations/st-4/curves "$(cat "$ROOT/samples/st-1-v3.json")"
+  expect_code 409 "submit without work order"
+  expect_field .detail.error work_order_required "submit without work order"
+  http_call POST /stations/st-4/curves "$(with_wo st-1-v3 WO-9999)"
+  expect_code 409 "submit with wrong work order"
+  expect_field .detail.error work_order_mismatch "submit with wrong work order"
+
+  say "current work order's curve pair commits; version keeps incrementing"
+  http_call POST /stations/st-4/curves "$(with_wo st-1-v3 WO-2001)"
+  expect_code 200 "submit with current work order"
+  expect_field .version 4 "version continues to increment across replacement"
+  expect_field .work_order WO-2001 "submit with current work order"
+  http_call GET /stations/st-4/curves
+  expect_code 200 "GET after calibration"
+  expect_field .version 4 "GET after calibration"
+  expect_field .work_order WO-2001 "GET after calibration"
+
+  say "re-reporting the current work order returns the original receipt"
+  http_call POST /stations/st-4/part-replacements '{"work_order":"WO-2001"}'
+  expect_code 200 "re-report WO-2001"
+  expect_field .deduplicated true "re-report WO-2001"
+  expect_field .receipt "$rcpt1" "re-report returns original receipt"
+
+  say "a newer work order supersedes; past work orders cannot be re-enabled"
+  http_call POST /stations/st-4/part-replacements '{"work_order":"WO-2002"}'
+  expect_code 201 "register WO-2002"
+  expect_field .supersedes WO-2001 "WO-2002 supersedes WO-2001"
+  expect_field .record_version 5 "second registration takes the next version"
+  rcpt2=$(printf '%s' "$BODY" | jq -r .receipt)
+  [ "$rcpt2" != "$rcpt1" ] || die "WO-2002 must get a new receipt"
+  http_call GET /stations/st-4/curves
+  expect_code 409 "pending again after superseding replacement"
+  expect_field .detail.work_order WO-2002 "pending again after superseding"
+  http_call POST /stations/st-4/part-replacements '{"work_order":"WO-2001"}'
+  expect_code 409 "re-enable past work order"
+  expect_field .detail.error work_order_already_used "re-enable past work order"
+  http_call POST /stations/st-4/curves "$(with_wo st-1-v4 WO-2002)"
+  expect_code 200 "submit WO-2002 curves"
+  expect_field .version 6 "version continues after superseding"
+
+  say "restart: old curves stay unserved during replay; current curve recovers"
+  api_restart
+  http_call GET /stations/st-4/curves
+  expect_code 409 "old curves not served while replaying"
+  expect_field .detail.error pending_calibration "old curves not served while replaying"
+  wait_ready st-4
+  http_call GET /stations/st-4/curves
+  expect_code 200 "GET st-4 after restart"
+  expect_field .version 6 "current work order curve recovered"
+  expect_field .work_order WO-2002 "current work order curve recovered"
+  http_call POST /stations/st-4/part-replacements '{"work_order":"WO-2002"}'
+  expect_code 200 "re-report WO-2002 after restart"
+  expect_field .deduplicated true "re-report WO-2002 after restart"
+  expect_field .receipt "$rcpt2" "receipt survives restart"
+
+  say "station without replacement keeps the original interface"
+  v=$(post_curves st-6 "$ROOT/samples/st-2-v1.json" | jq -r .version)
+  [ "$v" = "1" ] || die "st-6 v1 failed, got $v"
+  v=$(post_curves st-6 "$ROOT/samples/st-2-v2.json" | jq -r .version)
+  [ "$v" = "2" ] || die "st-6 version must keep incrementing, got $v"
+  expect_version st-6 2 "unaffected station"
+  http_call GET /stations/st-6/status
+  expect_field .replacement.active false "st-6 has no replacement"
+
+  say "interrupted registration: half-written record is invalid after restart"
+  v=$(post_curves st-7 "$ROOT/samples/st-3-v1.json" | jq -r .version)
+  [ "$v" = "1" ] || die "st-7 baseline failed, got $v"
+  curl -fsS -X POST \
+    "$BASE_URL/admin/debug/torn-replacement?station_id=st-7&work_order=WO-7001" \
+    | jq -c .
+  api_restart
+  wait_ready st-7
+  http_call GET /stations/st-7/curves
+  expect_code 200 "torn registration must not take effect"
+  expect_field .version 1 "torn registration must not take effect"
+  http_call GET /stations/st-7/status
+  expect_field .replacement.active false "torn registration discarded"
+  info "torn tail discarded: $(printf '%s' "$BODY" | jq -r .recovery.torn_tail_bytes) bytes"
+  http_call POST /stations/st-7/part-replacements '{"work_order":"WO-7001"}'
+  expect_code 201 "WO-7001 not burned by the torn write"
+
+  say "concurrency: slow old submission vs replacement registration (st-5)"
+  v=$(post_curves st-5 "$ROOT/samples/st-3-v1.json" | jq -r .version)
+  [ "$v" = "1" ] || die "st-5 baseline failed, got $v"
+  "$PYBIN" "$ROOT/scripts/make_big_curve.py" 800 > /tmp/dyno-race-curve.json
+  info "old submission starts ($(wc -c < /tmp/dyno-race-curve.json) bytes on a slow chunked disk)"
+  ( curl -sS -X POST "$BASE_URL/stations/st-5/curves" \
+      -H 'Content-Type: application/json' \
+      --data-binary @/tmp/dyno-race-curve.json \
+      -w $'\n%{http_code} %{time_total}' \
+      > /tmp/dyno-race-submit.out 2>&1 ) &
+  local sub_pid=$!
+  sleep 1
+  info "maintenance registers WO-3001 while the old submission is still writing"
+  http_call POST /stations/st-5/part-replacements '{"work_order":"WO-3001"}'
+  expect_code 201 "register WO-3001 during slow old write"
+  info "registration receipt $(printf '%s' "$BODY" | jq -r .receipt) after ${TIME}s"
+  wait "$sub_pid" 2>/dev/null || true
+  local sub_out sub_body sub_code sub_time last
+  sub_out=$(cat /tmp/dyno-race-submit.out)
+  sub_body=$(printf '%s\n' "$sub_out" | sed '$d')
+  last=$(printf '%s\n' "$sub_out" | tail -n 1)
+  sub_code="${last%% *}"
+  sub_time="${last##* }"
+  info "old submission finished after ${sub_time}s: HTTP $sub_code"
+  info "old submission body: $sub_body"
+  [ "$sub_code" = "409" ] || die "old submission must be refused, got $sub_code"
+  [ "$(printf '%s' "$sub_body" | jq -r .detail.error)" = "superseded_by_replacement" ] \
+    || die "old submission must be superseded_by_replacement: $sub_body"
+  info "OK: old curve fully on disk but never took effect after the registration"
+
+  say "old curve stays ineffective after restart (replay skips it by work order)"
+  http_call GET /stations/st-5/curves
+  expect_code 409 "pending after race"
+  api_restart
+  http_call GET /stations/st-5/curves
+  expect_code 409 "pending even while replaying"
+  expect_field .detail.error pending_calibration "pending even while replaying"
+  wait_ready st-5
+  http_call GET /stations/st-5/curves
+  expect_code 409 "still pending after restart"
+  http_call GET /stations/st-5/status
+  expect_field .replacement.active true "replacement recovered"
+  expect_field .replacement.work_order WO-3001 "replacement recovered"
+  local skipped
+  skipped=$(printf '%s' "$BODY" | jq -r .recovery.records_skipped_superseded)
+  [ "$skipped" -ge 2 ] || die "expected >=2 superseded records skipped, got $skipped"
+  info "OK: replay skipped $skipped old-work-order records (old curve not served)"
+
+  say "current work order's curve pair commits and survives another restart"
+  http_call POST /stations/st-5/curves "$(with_wo st-1-v1 WO-3001)"
+  expect_code 200 "submit WO-3001 curves"
+  expect_field .version 4 "version continues (old v1 + superseded v2 + registration v3)"
+  api_restart
+  wait_ready st-5
+  expect_version st-5 4 "current work order curve recovered"
+}
+
 main() {
   local phase="${1:-all}"
   case "$phase" in
@@ -236,14 +436,16 @@ main() {
     restart) phase_restart ;;
     pause)   phase_pause ;;
     kill)    phase_kill ;;
+    replace) phase_replace ;;
     all)
       phase_load
       phase_restart
       phase_pause
       phase_kill
+      phase_replace
       say "all demo phases passed"
       ;;
-    *) die "unknown phase '$phase' (load|restart|pause|kill|all)" ;;
+    *) die "unknown phase '$phase' (load|restart|pause|kill|replace|all)" ;;
   esac
 }
 
