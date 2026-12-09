@@ -1,0 +1,16 @@
+{
+  "loading": [
+    {"setpoint_nm": 0, "indicated_nm": 0.02},
+    {"setpoint_nm": 25, "indicated_nm": 25.05},
+    {"setpoint_nm": 50, "indicated_nm": 50.08},
+    {"setpoint_nm": 75, "indicated_nm": 75.12},
+    {"setpoint_nm": 100, "indicated_nm": 100.15}
+  ],
+  "unloading": [
+    {"setpoint_nm": 100, "indicated_nm": 100.18},
+    {"setpoint_nm": 75, "indicated_nm": 75.15},
+    {"setpoint_nm": 50, "indicated_nm": 50.11},
+    {"setpoint_nm": 25, "indicated_nm": 25.08},
+    {"setpoint_nm": 0, "indicated_nm": 0.05}
+  ]
+}

@@ -1,0 +1,27 @@
+services:
+  api:
+    build: .
+    image: dyno-calib-api:local
+    ports:
+      - "8000:8000"
+    environment:
+      DYNO_DATA_DIR: /data
+      # Demo hooks: make replay observable and WAL writes interruptible.
+      # Set to 0 / unset in production.
+      DYNO_REPLAY_START_DELAY_MS: "2000"
+      DYNO_REPLAY_RECORD_DELAY_MS: "300"
+      DYNO_WAL_WRITE_CHUNK_BYTES: "1024"
+      DYNO_WAL_WRITE_CHUNK_DELAY_MS: "50"
+      DYNO_TEST_HOOKS: "1"
+    volumes:
+      - dyno_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  dyno_data:
